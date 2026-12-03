@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<title>Табло — фігурне катання</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#0b1220;--card:#131c2e;--line:#243049;--fg:#f2f6ff;--mut:#8fa0bf;--acc:#4cc2ff;--gold:#ffd24c;--silver:#cfd8e6;--bronze:#e0985a}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,"Segoe UI",Roboto,Arial,sans-serif;overflow:hidden}
+.wrap{height:100%;display:flex;flex-direction:column;padding:2.2vh 2.5vw}
+header{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--line);padding-bottom:1.5vh}
+.ev{color:var(--mut);font-size:2.2vh}
+h1{margin:.3vh 0 0;font-size:5vh;line-height:1.1}
+h1 small{display:block;color:var(--acc);font-size:3vh;font-weight:600;margin-top:.5vh}
+.clock{font-size:6vh;font-weight:700;font-variant-numeric:tabular-nums}
+main{flex:1;min-height:0;padding-top:1.5vh}
+table{width:100%;border-collapse:collapse;font-size:4vh}
+th{color:var(--mut);font-size:2.3vh;font-weight:600;text-align:right;padding:.8vh 1vw;text-transform:uppercase}
+td{padding:1.2vh 1vw;text-align:right;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+th.l,td.l{text-align:left}
+td.pl{font-weight:800;width:6vw;text-align:center}
+td.name{font-weight:600}
+td.tss{font-weight:800;color:var(--acc)}
+tr.r1 td.pl{color:var(--gold)}tr.r2 td.pl{color:var(--silver)}tr.r3 td.pl{color:var(--bronze)}
+tr:nth-child(even) td{background:rgba(255,255,255,.025)}
+.msg{display:grid;place-items:center;height:100%;color:var(--mut);font-size:4vh;text-align:center;padding:0 5vw}
+footer{display:flex;justify-content:space-between;color:var(--mut);font-size:2vh;padding-top:1vh;border-top:1px solid var(--line)}
+.bar{height:.6vh;background:var(--line);margin-top:.8vh}.bar i{display:block;height:100%;width:0;background:var(--acc)}
+.err{color:#ff8a8a}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><div class="ev" id="ev">Завантаження…</div><h1 id="title">&nbsp;<small id="seg"></small></h1></div>
+    <div class="clock" id="clock"></div>
+  </header>
+  <main id="main"><div class="msg">Завантаження результатів…</div></main>
+  <div class="bar"><i id="prog"></i></div>
+  <footer><span id="upd"></span><span id="pg"></span></footer>
+</div>
+<script>
+/* ===== НАЛАШТУВАННЯ ===== */
+const P = new URLSearchParams(location.search);
+const BASE = "https://www.ukrfsf.org.ua/wp-content/uploads/Live_Reef/Live/";
+// Свій Cloudflare Worker (рекомендовано): ?proxy=https://your.worker.dev/?url=
+// Вставте сюди адресу свого воркера один раз, напр.: "https://tablo.ваш-акаунт.workers.dev/?url="
+const WORKER_URL = "";
+const MY_PROXY = P.get("proxy") || WORKER_URL;
+const PROXIES = [
+  u => u,                                                   // напряму (спрацює, якщо сайт дозволяє CORS)
+  ...(MY_PROXY ? [u => MY_PROXY + encodeURIComponent(u)] : []),
+  u => "https://corsproxy.io/?url=" + encodeURIComponent(u),
+  u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u)
+];
+const REFRESH_SEC = +(P.get("refresh") || 45);   // як часто оновлювати дані
+const SLIDE_SEC   = +(P.get("slide") || 10);     // як довго показувати одну сторінку
+const ROWS        = +(P.get("rows") || 8);       // рядків на сторінці
+const HISTORY     = +(P.get("history") || 3);    // скільки останніх програм крутити
+const PIN         = P.get("seg");                // ?seg=SEG007 — зафіксувати одну програму
+/* ========================= */
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let slides = [], idx = 0, tick = 0, lastOk = null;
+
+async function get(path){
+  const url = BASE + path + (path.includes("?") ? "&" : "?") + "t=" + Date.now();
+  let err;
+  for (const mk of PROXIES){
+    try{
+      const r = await fetch(mk(url), {cache:"no-store"});
+      if (!r.ok) throw new Error(r.status);
+      const t = await r.text();
+      if (t.length < 200) throw new Error("empty");
+      return new DOMParser().parseFromString(t, "text/html");
+    }catch(e){ err = e; }
+  }
+  throw err;
+}
+const txt = el => (el ? el.textContent.replace(/\s+/g," ").trim() : "");
+
+function parseSchedule(doc){
+  const out = []; let date = "";
+  for (const t of doc.querySelectorAll("table")){
+    const h = txt(t.querySelector("tr"));
+    if (!/Date/i.test(h) || !/Time/i.test(h)) continue;
+    for (const tr of t.querySelectorAll("tr")){
+      const td = [...tr.children]; if (td.length < 4 || td[0].tagName === "TH") continue;
+      if (txt(td[0])) date = txt(td[0]);
+      const time = txt(td[1]), a = td[3].querySelector("a");
+      if (!time || !a) continue;
+      const [d,m,y] = date.split("."), [hh,mm,ss] = time.split(":");
+      out.push({ start:new Date(+y,m-1,+d,+hh,+mm,+(ss||0)), cat:txt(td[2]), seg:txt(td[3]),
+                 id:(a.getAttribute("href")||"").split("/").pop() });
+    }
+  }
+  return out;
+}
+
+function parseResults(doc){
+  for (const t of doc.querySelectorAll("table")){
+    const ths = [...t.querySelectorAll("th")].map(txt);
+    if (!ths.includes("Name")) continue;
+    const rows = [];
+    for (const tr of t.querySelectorAll("tr")){
+      const td = [...tr.children]; if (td[0] && td[0].tagName === "TH") continue;
+      if (td.length < ths.length - 1) continue;
+      const o = {}; ths.forEach((h,i) => { if (h) o[h.replace(/[=+\-\s]/g,"")] = txt(td[i]); });
+      if (o.Name) rows.push(o);
+    }
+    const upd = (doc.body.textContent.match(/Last Update:\s*([\d.]+\s+[\d:]+)/)||[])[1] || "";
+    return { rows, upd };
+  }
+  return { rows:[], upd:"" };
+}
+
+function pages(rows){ const p=[]; for(let i=0;i<rows.length;i+=ROWS) p.push(rows.slice(i,i+ROWS)); return p; }
+
+async function load(){
+  try{
+    let list;
+    if (PIN) list = [{ id:PIN, cat:"", seg:"" }];
+    else {
+      const sch = parseSchedule(await get("index.htm"));
+      const now = new Date();
+      list = sch.filter(s => s.start <= now).slice(-HISTORY).reverse();
+      if (!list.length && sch.length) list = [sch[0]];
+    }
+    const next = [];
+    for (const s of list){
+      const r = parseResults(await get(s.id));
+      const scored = r.rows.filter(x => x.TSS && parseFloat(x.TSS) > 0);
+      if (!scored.length) continue;
+      scored.sort((a,b) => (+a.Pl||99) - (+b.Pl||99));
+      pages(scored).forEach((rows,i,all) => next.push({ cat:s.cat, seg:s.seg, rows, upd:r.upd, i, n:all.length }));
+    }
+    if (next.length){ slides = next; lastOk = new Date(); idx = Math.min(idx, slides.length-1); }
+    else if (!slides.length) show(null, "Результатів поки немає — очікуємо виступи");
+    $("ev").classList.remove("err");
+  }catch(e){
+    $("ev").textContent = "Немає зв’язку з сайтом змагань — показую останні дані";
+    $("ev").classList.add("err");
+    if (!slides.length) show(null, "Не вдалося завантажити дані. Перевірте інтернет або налаштуйте proxy.");
+  }
+}
+
+function show(s, m){
+  if (!s){ $("main").innerHTML = `<div class="msg">${esc(m)}</div>`; return; }
+  $("title").firstChild.nodeValue = s.cat || "Результати";
+  $("seg").textContent = s.seg || "";
+  const hasDed = s.rows.some(r => r.Ded);
+  $("main").innerHTML = `<table><thead><tr><th>М</th><th class="l">Учасниця / Учасник</th><th>Клуб</th><th>TES</th><th>PCS</th>${hasDed?"<th>Ded</th>":""}<th>Сума</th></tr></thead><tbody>` +
+    s.rows.map(r => `<tr class="r${r.Pl}"><td class="pl">${esc(r.Pl||"")}</td><td class="l name">${esc(r.Name)}</td><td>${esc(r.Nation||"")}</td><td>${esc(r.TES||"")}</td><td>${esc(r.PCS||"")}</td>${hasDed?`<td>${esc(r.Ded||"")}</td>`:""}<td class="tss">${esc(r.TSS||"")}</td></tr>`).join("") +
+    `</tbody></table>`;
+  $("pg").textContent = s.n > 1 ? `Сторінка ${s.i+1} з ${s.n}` : "";
+  $("upd").textContent = s.upd ? `Оновлено на сайті: ${s.upd}` : "";
+  if (lastOk && !$("ev").classList.contains("err")) $("ev").textContent = "Live · " + lastOk.toLocaleTimeString("uk-UA",{hour:"2-digit",minute:"2-digit"});
+}
+
+function loop(){
+  tick++;
+  $("prog").style.width = (tick % SLIDE_SEC) / SLIDE_SEC * 100 + "%";
+  if (tick % SLIDE_SEC === 0 && slides.length){ idx = (idx+1) % slides.length; show(slides[idx]); }
+  if (tick % REFRESH_SEC === 0) load().then(() => slides.length && show(slides[idx]));
+  $("clock").textContent = new Date().toLocaleTimeString("uk-UA",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+}
+load().then(() => { if (slides.length) show(slides[0]); });
+setInterval(loop, 1000);
+</script>
+</body>
+</html>
